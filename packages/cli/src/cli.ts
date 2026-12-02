@@ -157,7 +157,22 @@ export async function runCli(argv: readonly string[], io: CliIo = DEFAULT_IO): P
       }
 
       if (command === "list") {
-        const status = flags.get("status") as ExecutionStatus | undefined;
+        const rawStatus = flags.get("status");
+        const validStatuses = new Set<ExecutionStatus>([
+          "PENDING",
+          "RUNNING",
+          "COMPLETED",
+          "COMPENSATING",
+          "COMPENSATED",
+          "FAILED",
+          "CANCELLED",
+        ]);
+        if (rawStatus !== undefined && !validStatuses.has(rawStatus as ExecutionStatus)) {
+          throw new ValidationError(
+            `Invalid status "${rawStatus}". Expected one of: ${Array.from(validStatuses).join(", ")}.`,
+          );
+        }
+        const status = rawStatus as ExecutionStatus | undefined;
         const workflowName = flags.get("workflow");
         const result = engine.listExecutions({ status, workflowName });
         io.stdout(JSON.stringify(result, null, 2));

@@ -111,5 +111,9 @@ describe("CLI (dwe)", () => {
       await runCli(["resume", parsedRun.execution.id, "--db", dbPath], resumeCompleted.io),
     ).toBe(1);
     expect(resumeCompleted.err.join("\n")).toContain("Conflict");
+
+    const badStatus = capture();
+    expect(await runCli(["list", "--status", "BOGUS", "--db", dbPath], badStatus.io)).toBe(1);
+    expect(badStatus.err.join("\n")).toContain("Invalid status");
   });
 });

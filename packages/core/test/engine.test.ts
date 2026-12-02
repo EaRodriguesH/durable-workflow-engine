@@ -340,4 +340,219 @@ describe("WorkflowEngine core & example workflows", () => {
     expect(compensated).toEqual(["first-step"]);
     store.close();
   });
+
+  it("rejects concurrent resume() calls with ConflictError without duplicating side effects (A1)", async () => {
+    const store = new SQLiteEventStore(":memory:");
+    let crashFirst = true;
+    let step2Calls = 0;
+
+    const wf = defineWorkflow({
+      name: "concurrent-resume",
+      version: "1.0.0",
+      description: "Tests concurrent resume locking",
+      inputSchema: z.object({}),
+      run: async (ctx) => {
+        await ctx.step("s1", () => Promise.resolve("ok"));
+        await ctx.step("s2", async () => {
+          if (crashFirst) {
+            throw new ProcessCrashSimulationError();
+          }
+          step2Calls += 1;
+          await new Promise((resolve) => {
+            setTimeout(resolve, 60);
+          });
+          return "done";
+        });
+        return { ok: true };
+      },
+    });
+
+    const engine = new WorkflowEngine(store).register(wf);
+    await expect(engine.start("concurrent-resume", {})).rejects.toThrow(
+      ProcessCrashSimulationError,
+    );
+    const execId = engine.listExecutions({ status: "RUNNING" }).items[0]?.id ?? "";
+
+    crashFirst = false;
+    const [r1, r2] = await Promise.allSettled([engine.resume(execId), engine.resume(execId)]);
+    const fulfilled = [r1, r2].filter((r) => r.status === "fulfilled");
+    const rejected = [r1, r2].filter((r): r is PromiseRejectedResult => r.status === "rejected");
+
+    expect(fulfilled).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+    expect(rejected[0]?.reason).toBeInstanceOf(ConflictError);
+    expect(step2Calls).toBe(1);
+    store.close();
+  });
+
+  it("prevents forward execution after compensation failure or mid-compensation crash (A2)", async () => {
+    // Part 1: compensation fails -> FAILED is terminal and cannot resume forward
+    const store1 = new SQLiteEventStore(":memory:");
+    const wfCompFail = defineWorkflow({
+      name: "comp-fail-wf",
+      version: "1.0.0",
+      description: "Compensation failure terminal test",
+      inputSchema: z.object({}),
+      run: async (ctx) => {
+        await ctx.step("a", () => Promise.resolve("a"), {
+          compensate: () => Promise.resolve(),
+        });
+        await ctx.step("b", () => Promise.resolve("b"), {
+          compensate: () => Promise.reject(new Error("compB failed")),
+        });
+        await ctx.step("c", () => Promise.reject(new NonRetryableError("c failed")));
+        return { ok: true };
+      },
+    });
+
+    const engine1 = new WorkflowEngine(store1).register(wfCompFail);
+    const res1 = await engine1.start("comp-fail-wf", {});
+    expect(res1.execution.status).toBe("FAILED");
+    await expect(engine1.resume(res1.execution.id)).rejects.toThrow(ConflictError);
+    store1.close();
+
+    // Part 2: crash during compensation -> status COMPENSATING -> resume finishes pending compensations ONLY
+    const dbPath = createTempDbPath("crash-during-comp.db");
+    let crashInCompA = true;
+    let stepCCalls = 0;
+    const compRan: string[] = [];
+
+    const buildWf = () =>
+      defineWorkflow({
+        name: "crash-in-comp",
+        version: "1.0.0",
+        description: "Crash mid-compensation test",
+        inputSchema: z.object({}),
+        run: async (ctx) => {
+          await ctx.step("a", () => Promise.resolve("a"), {
+            compensate: () => {
+              if (crashInCompA) {
+                throw new ProcessCrashSimulationError("Crash during compA");
+              }
+              compRan.push("a");
+              return Promise.resolve();
+            },
+          });
+          await ctx.step("b", () => Promise.resolve("b"), {
+            compensate: () => {
+              compRan.push("b");
+              return Promise.resolve();
+            },
+          });
+          await ctx.step("c", () => {
+            stepCCalls += 1;
+            return Promise.reject(new NonRetryableError("c failed"));
+          });
+          return { ok: true };
+        },
+      });
+
+    const store2a = new SQLiteEventStore(dbPath);
+    const engine2a = new WorkflowEngine(store2a).register(buildWf());
+    await expect(engine2a.start("crash-in-comp", {})).rejects.toThrow(ProcessCrashSimulationError);
+    const compensatingId = engine2a.listExecutions({ status: "COMPENSATING" }).items[0]?.id ?? "";
+    expect(compensatingId).not.toBe("");
+    store2a.close();
+
+    crashInCompA = false;
+    const store2b = new SQLiteEventStore(dbPath);
+    const engine2b = new WorkflowEngine(store2b).register(buildWf());
+    const resumed = await engine2b.resume(compensatingId);
+
+    expect(resumed.status).toBe("COMPENSATED");
+    // b was compensated before crash (not re-run), a was compensated on resume, c never re-ran
+    expect(compRan).toEqual(["b", "a"]);
+    expect(stepCCalls).toBe(1);
+    store2b.close();
+  });
+
+  it("waits for parallel siblings to settle on failure and compensates completed siblings (A3)", async () => {
+    const store = new SQLiteEventStore(":memory:");
+    const compensated: string[] = [];
+
+    const parallelFailWf = defineWorkflow({
+      name: "parallel-sibling-fail",
+      version: "1.0.0",
+      description: "Parallel sibling settlement test",
+      inputSchema: z.object({}),
+      run: async (ctx) => {
+        await ctx.parallel([
+          () =>
+            ctx.step("fast-fail", async () => {
+              await new Promise((resolve) => {
+                setTimeout(resolve, 10);
+              });
+              throw new NonRetryableError("fast branch failed");
+            }),
+          () =>
+            ctx.step(
+              "slow-sibling",
+              async () => {
+                await new Promise((resolve) => {
+                  setTimeout(resolve, 60);
+                });
+                return { reserved: true };
+              },
+              {
+                compensate: () => {
+                  compensated.push("slow-sibling");
+                  return Promise.resolve();
+                },
+              },
+            ),
+        ]);
+        return { ok: true };
+      },
+    });
+
+    const engine = new WorkflowEngine(store).register(parallelFailWf);
+    const { execution } = await engine.start("parallel-sibling-fail", {});
+    expect(execution.status).toBe("COMPENSATED");
+    expect(compensated).toEqual(["slow-sibling"]);
+
+    // Wait briefly to confirm no stray events are appended after terminal event
+    await new Promise((resolve) => {
+      setTimeout(resolve, 40);
+    });
+    const events = engine.getEvents(execution.id);
+    expect(events.at(-1)?.eventType).toBe("WORKFLOW_COMPENSATED");
+    store.close();
+  });
+
+  it("interrupts ctx.sleep on cancel and rejects durations above 60000ms (M2, M3)", async () => {
+    const store = new SQLiteEventStore(":memory:");
+    const sleepWf = defineWorkflow({
+      name: "sleep-cancel-wf",
+      version: "1.0.0",
+      description: "Sleep cancellation and bounds test",
+      inputSchema: z.object({ ms: z.number() }),
+      run: async (ctx, input) => {
+        await ctx.sleep("nap", input.ms);
+        return { woke: true };
+      },
+    });
+
+    const engine = new WorkflowEngine(store).register(sleepWf);
+
+    // M3: reject > 60_000ms
+    const tooLong = await engine.start("sleep-cancel-wf", { ms: 3_600_000 });
+    expect(tooLong.execution.status).toBe("FAILED");
+    expect(tooLong.execution.errorMessage).toContain("60000ms");
+
+    // M2: cancel during 5000ms sleep finishes quickly as CANCELLED
+    const startedAt = Date.now();
+    const runPromise = engine.start("sleep-cancel-wf", { ms: 5_000 });
+    await new Promise((resolve) => {
+      setTimeout(resolve, 40);
+    });
+    const runningId = engine.listExecutions({ status: "RUNNING" }).items[0]?.id ?? "";
+    expect(runningId).not.toBe("");
+    engine.cancel(runningId);
+
+    const { execution } = await runPromise;
+    const elapsedMs = Date.now() - startedAt;
+    expect(execution.status).toBe("CANCELLED");
+    expect(elapsedMs).toBeLessThan(1_000);
+    store.close();
+  });
 });

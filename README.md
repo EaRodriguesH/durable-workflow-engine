@@ -165,8 +165,10 @@ Execução da CLI sobre `examples/order-success.json` (1 falha transiente simula
 ## Limitações conhecidas
 
 - A persistência usa **SQLite** em modo `WAL`, ideal para instância única, testes determinísticos e execução local; ambientes multi-worker distribuídos exigiriam um banco centralizado (como PostgreSQL) e _leases_ de execução por worker.
-- O cancelamento via `POST /api/v1/executions/:id/cancel` é **cooperativo**: o motor verifica o sinal de cancelamento antes de iniciar cada step/branch/timer e dispara as compensações já registradas.
-- A API não implementa autenticação/autorização própria nesta versão, assumindo uso em rede privada ou atrás de um gateway autenticador.
+- O cancelamento via `POST /api/v1/executions/:id/cancel` é **cooperativo**: o motor verifica o sinal de cancelamento antes de iniciar cada step/branch/timer, em fatias curtas durante `ctx.sleep` e antes de concluir a execução, disparando as compensações já registradas.
+- `ctx.sleep` aceita durações entre `0` e `60.000 ms` (60 s); valores fora dessa faixa são rejeitados com `ValidationError` (timers de horas/dias exigiriam um agendador persistente externo).
+- As saídas retornadas por steps são persistidas em JSON para replay; tipos não JSON-nativos (como `Date` ou `Map`) devem ser convertidos explicitamente para primitivos/objetos JSON.
+- A API não implementa autenticação/autorização própria nesta versão e mantém CORS aberto (`origin: true`), assumindo uso em rede privada ou atrás de um gateway autenticador.
 
 ## Licença
 

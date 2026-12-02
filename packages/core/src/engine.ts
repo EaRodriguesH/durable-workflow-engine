@@ -86,9 +86,17 @@ async function runWithTimeout<T>(
   }
 }
 
+class CompensationResumeSignal extends Error {
+  public constructor() {
+    super("Resuming pending saga compensations only");
+    this.name = "CompensationResumeSignal";
+  }
+}
+
 export class WorkflowEngine {
   private readonly store: SQLiteEventStore;
   private readonly workflows = new Map<string, WorkflowDefinition>();
+  private readonly activeExecutions = new Set<string>();
   private readonly randomFn: () => number;
   private readonly sleepFn: (ms: number) => Promise<void>;
 
@@ -157,10 +165,17 @@ export class WorkflowEngine {
   }
 
   public async resume(executionId: string): Promise<ExecutionRecord> {
+    if (this.activeExecutions.has(executionId)) {
+      throw new ConflictError(
+        `Execution "${executionId}" is currently running and cannot be resumed concurrently.`,
+      );
+    }
+
     const execution = this.store.getExecution(executionId);
     if (
       execution.status === "COMPLETED" ||
       execution.status === "COMPENSATED" ||
+      execution.status === "FAILED" ||
       execution.status === "CANCELLED"
     ) {
       throw new ConflictError(
@@ -203,6 +218,25 @@ export class WorkflowEngine {
     execution: ExecutionRecord,
     typedInput: unknown,
   ): Promise<ExecutionRecord> {
+    if (this.activeExecutions.has(execution.id)) {
+      throw new ConflictError(
+        `Execution "${execution.id}" is already running in this engine instance.`,
+      );
+    }
+    this.activeExecutions.add(execution.id);
+
+    try {
+      return await this.runExecutionLocked(workflow, execution, typedInput);
+    } finally {
+      this.activeExecutions.delete(execution.id);
+    }
+  }
+
+  private async runExecutionLocked(
+    workflow: WorkflowDefinition,
+    execution: ExecutionRecord,
+    typedInput: unknown,
+  ): Promise<ExecutionRecord> {
     const existingEvents = this.store.getEvents(execution.id);
 
     const completedSteps = new Map<string, unknown>();
@@ -212,6 +246,7 @@ export class WorkflowEngine {
     const priorAttempts = new Map<string, number>();
 
     let hasStartedEvent = false;
+    let hasCompensationEvents = execution.status === "COMPENSATING";
     for (const evt of existingEvents) {
       if (evt.eventType === "WORKFLOW_STARTED") {
         hasStartedEvent = true;
@@ -230,12 +265,22 @@ export class WorkflowEngine {
         evaluatedBranches.set(evt.stepName, Boolean(evt.payload["result"]));
       } else if (evt.eventType === "TIMER_COMPLETED" && evt.stepName !== null) {
         completedTimers.add(evt.stepName);
-      } else if (evt.eventType === "COMPENSATION_COMPLETED" && evt.stepName !== null) {
-        completedCompensations.add(evt.stepName);
+      } else if (
+        evt.eventType === "COMPENSATION_STARTED" ||
+        evt.eventType === "COMPENSATION_COMPLETED" ||
+        evt.eventType === "COMPENSATION_FAILED"
+      ) {
+        hasCompensationEvents = true;
+        if (evt.eventType === "COMPENSATION_COMPLETED" && evt.stepName !== null) {
+          completedCompensations.add(evt.stepName);
+        }
       }
     }
 
-    this.store.updateExecutionStatus(execution.id, "RUNNING");
+    const compensationOnly = hasCompensationEvents;
+    if (!compensationOnly) {
+      this.store.updateExecutionStatus(execution.id, "RUNNING");
+    }
     if (!hasStartedEvent) {
       this.store.appendEvent({
         executionId: execution.id,
@@ -301,6 +346,11 @@ export class WorkflowEngine {
           const cached = completedSteps.get(name) as TOutput;
           registerCompensate(cached);
           return cached;
+        }
+
+        // If the execution already entered compensation, never run new forward steps
+        if (compensationOnly) {
+          throw new CompensationResumeSignal();
         }
 
         const policy = resolveRetryPolicy(options.retry);
@@ -395,8 +445,13 @@ export class WorkflowEngine {
         branches: TBranches,
       ): Promise<{ -readonly [K in keyof TBranches]: Awaited<ReturnType<TBranches[K]>> }> => {
         checkCancelled();
-        const settled = await Promise.all(branches.map((branch) => branch()));
-        return settled as {
+        const results = await Promise.allSettled(branches.map((branch) => branch()));
+        const rejected = results.find((r): r is PromiseRejectedResult => r.status === "rejected");
+        if (rejected !== undefined) {
+          throw rejected.reason;
+        }
+        const values = results.map((r) => (r as PromiseFulfilledResult<unknown>).value);
+        return values as {
           -readonly [K in keyof TBranches]: Awaited<ReturnType<TBranches[K]>>;
         };
       },
@@ -436,21 +491,43 @@ export class WorkflowEngine {
         if (completedTimers.has(name)) {
           return;
         }
-        const safeMs = Math.max(0, Math.min(60_000, Math.floor(durationMs)));
-        await this.sleepFn(safeMs);
+        if (compensationOnly) {
+          throw new CompensationResumeSignal();
+        }
+        if (!Number.isFinite(durationMs) || durationMs < 0 || durationMs > 60_000) {
+          throw new ValidationError(
+            `sleep durationMs for "${name}" must be between 0 and 60000ms (got ${durationMs}).`,
+          );
+        }
+        const totalMs = Math.floor(durationMs);
+        const sliceMs = 25;
+        let remaining = totalMs;
+        while (remaining > 0) {
+          checkCancelled();
+          const stepMs = Math.min(sliceMs, remaining);
+          await this.sleepFn(stepMs);
+          remaining -= stepMs;
+        }
+        checkCancelled();
         completedTimers.add(name);
         this.store.appendEvent({
           executionId: execution.id,
           eventType: "TIMER_COMPLETED",
           stepName: name,
-          payload: { durationMs: safeMs },
+          payload: { durationMs: totalMs },
         });
       },
     };
 
     try {
-      checkCancelled();
+      if (!compensationOnly) {
+        checkCancelled();
+      }
       const output = await workflow.run(ctx, typedInput);
+      if (compensationOnly) {
+        throw new CompensationResumeSignal();
+      }
+      checkCancelled();
       this.store.appendEvent({
         executionId: execution.id,
         eventType: "WORKFLOW_COMPLETED",
@@ -468,7 +545,10 @@ export class WorkflowEngine {
       }
 
       const isCancelled = err instanceof WorkflowCancelledError;
-      const errMsg = errorMessageOf(err);
+      const errMsg =
+        err instanceof CompensationResumeSignal
+          ? (execution.errorMessage ?? "Resumed pending compensations")
+          : errorMessageOf(err);
 
       // Run saga compensations in LIFO order
       if (compensations.length > 0) {
@@ -498,6 +578,9 @@ export class WorkflowEngine {
               payload: {},
             });
           } catch (compErr: unknown) {
+            if (compErr instanceof ProcessCrashSimulationError) {
+              throw compErr;
+            }
             compensationFailed = true;
             this.store.appendEvent({
               executionId: execution.id,

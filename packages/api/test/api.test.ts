@@ -20,7 +20,33 @@ describe("Fastify API integration", () => {
 
       const openapi = await app.inject({ method: "GET", url: "/docs/json" });
       expect(openapi.statusCode).toBe(200);
-      expect(openapi.json()).toMatchObject({ openapi: "3.1.0" });
+      const spec = openapi.json<{
+        openapi: string;
+        paths: Record<
+          string,
+          {
+            post?: {
+              requestBody?: unknown;
+              parameters?: { name: string; in: string }[];
+              responses?: Record<string, unknown>;
+            };
+          }
+        >;
+      }>();
+      expect(spec.openapi).toBe("3.1.0");
+      const postExec = spec.paths["/api/v1/executions"]?.post;
+      expect(postExec?.requestBody).toBeDefined();
+      expect(
+        postExec?.parameters?.some((p) => p.in === "header" && p.name === "idempotency-key"),
+      ).toBe(true);
+      expect(postExec?.responses?.["201"]).toBeDefined();
+      expect(postExec?.responses?.["200"]).toBeDefined();
+      expect(postExec?.responses?.["409"]).toBeDefined();
+
+      // Unknown route returns 404 in RFC 7807 (B1)
+      const unknownRoute = await app.inject({ method: "GET", url: "/api/v1/does-not-exist" });
+      expect(unknownRoute.statusCode).toBe(404);
+      expect(unknownRoute.headers["content-type"]).toContain("application/problem+json");
 
       const wfList = await app.inject({ method: "GET", url: "/api/v1/workflows" });
       expect(wfList.statusCode).toBe(200);
