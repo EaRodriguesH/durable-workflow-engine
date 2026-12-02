@@ -1,0 +1,8 @@
+{
+  "orderId": "ORD-2026-001",
+  "customerId": "cust-horizonte",
+  "currency": "BRL",
+  "items": [{ "sku": "NOTEBOOK-14", "quantity": 2, "unitPriceCents": 320000 }],
+  "simulatePaymentTransientFailures": 1,
+  "simulateDispatchFailure": false
+}

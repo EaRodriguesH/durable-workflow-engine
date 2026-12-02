@@ -1,0 +1,8 @@
+{
+  "invoiceId": "INV-2026-010",
+  "merchantId": "loja-sul",
+  "grossAmountCents": 250000,
+  "currency": "BRL",
+  "feeBps": 250,
+  "taxExempt": false
+}

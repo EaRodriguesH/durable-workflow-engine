@@ -1,0 +1,8 @@
+{
+  "orderId": "ORD-2026-002",
+  "customerId": "cust-norte",
+  "currency": "BRL",
+  "items": [{ "sku": "MONITOR-27", "quantity": 1, "unitPriceCents": 189900 }],
+  "simulatePaymentTransientFailures": 0,
+  "simulateDispatchFailure": true
+}
